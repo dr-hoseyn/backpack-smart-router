@@ -1,5 +1,10 @@
 export const numberFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 });
-export const clockFormat = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+export const clockFormat = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Tehran', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+export const chartSampleFormat = new Intl.DateTimeFormat('fa-IR-u-nu-latn', {
+  timeZone: 'Asia/Tehran', dateStyle: 'medium', timeStyle: 'medium',
+});
 export const fmt = (value?: number | null) => value == null ? '—' : numberFormat.format(value);
 export const percent = (value?: number | null) => value == null ? '—' : `${fmt(value)}%`;
 export const timestamp = (value: string | number) =>

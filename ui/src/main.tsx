@@ -3,8 +3,8 @@ import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/vazirmatn';
 import './style.css';
 import { APIError, request, type Audit, type Backend, type BackendStatus, type Config, type Point, type Session, type Status } from './api';
-import { clockFormat, fmt, numberFormat, percent, strategies, timestamp } from './display';
-import { RouteTopology, StatusBadge } from './Topology';
+import { chartSampleFormat, clockFormat, fmt, numberFormat, percent, strategies, timestamp } from './display';
+import { RouteHealth, RouteTopology } from './Topology';
 
 const mbps = (value?: number) => value === undefined ? '—' : fmt(value * 8 / 1e6);
 const traffic = (value?: number) => value === undefined ? '—' : fmt(value / 1e9);
@@ -39,7 +39,10 @@ function Login({ onLogin }: { onLogin: (session: Session) => void }) {
 }
 
 function Chart({ points, label, light }: { points: Point[]; label: string; light: boolean }) {
+  const left = 49, rightInset = 12;
   const ref = useRef<HTMLCanvasElement>(null);
+  const [sampleTime, setSampleTime] = useState<number>();
+  const sample = points.find(point => point.time === sampleTime);
   useEffect(() => {
     const canvas = ref.current;
     if (!canvas || points.length < 2) return;
@@ -50,11 +53,20 @@ function Chart({ points, label, light }: { points: Point[]; label: string; light
       if (!context) return;
       context.scale(ratio, ratio);
       const css = getComputedStyle(canvas);
-      const left = 49, right = width - 12, top = 14, bottom = height - 32;
+      const right = width - rightInset, top = 14;
       const maxValue = Math.max(1, ...points.map(point => Math.max(point.rx, point.tx) * 8 / 1e6));
       const start = points[0].time, elapsed = Math.max(1, points.at(-1)!.time - start);
       context.font = '11px Vazirmatn Variable, sans-serif';
       context.direction = 'ltr';
+      const labelSpacing = context.measureText('00:00').width + 8;
+      const step = elapsed <= 3600 ? 300 :
+        [900, 1800, 3600, 7200, 14400, 28800, 86400].find(seconds => elapsed / seconds * labelSpacing <= right - left) ?? 86400;
+      const rows = Math.max(1, Math.ceil(labelSpacing * elapsed / step / Math.max(1, right - left)));
+      const bottom = height - 20 - 14 * rows;
+      const [hour, minute] = clockFormat.format(start * 1000).split(':').map(Number);
+      const localMidnight = start - hour * 3600 - minute * 60 - start % 60;
+      const firstTick = localMidnight + Math.ceil((start - localMidnight) / step) * step;
+      const xAt = (time: number) => left + (right - left) * (time - start) / elapsed;
       context.textAlign = 'left';
       context.fillStyle = css.getPropertyValue('--muted');
       context.strokeStyle = css.getPropertyValue('--line');
@@ -63,9 +75,24 @@ function Chart({ points, label, light }: { points: Point[]; label: string; light
         context.beginPath(); context.moveTo(left, y); context.lineTo(right, y); context.stroke();
         context.fillText(numberFormat.format(maxValue * (1 - tick / 4)), 2, y + 3);
       }
-      context.fillText(clockFormat.format(start * 1000), left, height - 6);
-      context.textAlign = 'right';
-      context.fillText(clockFormat.format((start + elapsed) * 1000), right, height - 6);
+      context.textAlign = 'center';
+      for (let time = firstTick, tick = 0; time <= start + elapsed; time += step, tick++) {
+        const x = xAt(time);
+        context.beginPath(); context.moveTo(x, top); context.lineTo(x, bottom + 4); context.stroke();
+        const labelX = Math.min(width - labelSpacing / 2, Math.max(left, x));
+        context.fillText(clockFormat.format(time * 1000), labelX, bottom + 16 + (tick % rows) * 14);
+      }
+      if (firstTick > start + elapsed) {
+        context.textAlign = 'left';
+        context.fillText(clockFormat.format(start * 1000), left, bottom + 16);
+      }
+      if (sample) {
+        const x = xAt(sample.time);
+        context.strokeStyle = css.getPropertyValue('--muted');
+        context.setLineDash([3, 3]);
+        context.beginPath(); context.moveTo(x, top); context.lineTo(x, bottom); context.stroke();
+        context.setLineDash([]);
+      }
       const gaps = points.slice(1).map((point, index) => point.time - points[index].time).sort((a, b) => a - b);
       const maxGap = Math.max(12, gaps[Math.floor(gaps.length / 2)] * 3);
       for (const [key, color] of [['rx', '--accent'], ['tx', '--secondary']] as const) {
@@ -73,7 +100,7 @@ function Chart({ points, label, light }: { points: Point[]; label: string; light
         context.lineWidth = 2;
         context.beginPath();
         points.forEach((point, index) => {
-          const x = left + (right - left) * (point.time - start) / elapsed;
+          const x = xAt(point.time);
           const y = bottom - (bottom - top) * (point[key] * 8 / 1e6) / maxValue;
           if (index === 0 || point.time - points[index - 1].time > maxGap) context.moveTo(x, y);
           else context.lineTo(x, y);
@@ -85,8 +112,25 @@ function Chart({ points, label, light }: { points: Point[]; label: string; light
     observer.observe(canvas);
     draw();
     return () => observer.disconnect();
-  }, [points, light]);
-  return points.length > 1 ? <canvas ref={ref} aria-label={label} role="img" />
+  }, [points, light, sample]);
+  function selectSample(clientX: number) {
+    const bounds = ref.current?.getBoundingClientRect();
+    if (!bounds || points.length < 2) return;
+    const start = points[0].time, end = points.at(-1)!.time;
+    const time = start + (end - start) * (clientX - bounds.left - left) / Math.max(1, bounds.width - left - rightInset);
+    const next = points.findIndex(point => point.time >= time);
+    const index = next === -1 ? points.length - 1
+      : next > 0 && time - points[next - 1].time < points[next].time - time ? next - 1 : next;
+    setSampleTime(points[index].time);
+  }
+  return points.length > 1 ? <>
+    <canvas ref={ref} aria-label={label} role="img"
+      onPointerMove={event => { if (event.pointerType === 'mouse') selectSample(event.clientX); }}
+      onPointerDown={event => selectSample(event.clientX)} />
+    <div className="chart-time"><span>به وقت تهران</span>
+      {sample && <time dateTime={new Date(sample.time * 1000).toISOString()}>{chartSampleFormat.format(sample.time * 1000)}</time>}
+    </div>
+  </>
     : <div className="empty">برای این بازه هنوز نمونهٔ کافی جمع نشده است.</div>;
 }
 
@@ -107,16 +151,28 @@ function Overview({ status, cfg, light, openBackend }: {
     return () => { current = false; clearInterval(timer); };
   }, [range]);
   const backends = status?.backends ?? [];
+  const kernelTraffic = status?.kernelTraffic === 'included';
+  const healthy = backends.filter(backend => backend.state === 'healthy' && backend.kernelTLS !== false).length;
   const stats = [
-    { title: 'ورودی سالم', value: status?.online ? fmt(backends.filter(b => b.state === 'healthy').length) + ' / ' + fmt(backends.length) : '—', unit: 'مسیر' },
-    { title: status?.kernelTraffic ? 'جریان فعال در Go' : 'اتصال و جریان فعال', value: fmt(status?.online ? status.active : undefined), unit: 'جریان' },
-    { title: 'دریافت / ارسال', value: status?.online ? mbps(status.rxRate) + ' / ' + mbps(status.txRate) : '—', unit: 'Mbps' },
+    { title: status?.kernelTraffic && !status.kernelConnections ? 'اتصال‌های فعال Go' : 'اتصال‌ها و جریان‌های فعال',
+      value: fmt(status?.online ? status.active : undefined), unit: '' },
+    { title: 'مقصدهای سالم', value: status?.online ? fmt(healthy) + ' / ' + fmt(backends.length) : '—', unit: 'مسیر' },
     { title: 'ترافیک عبوری', value: traffic(status?.online ? status.rx + status.tx : undefined), unit: 'GB' },
   ];
   return <>
     {status?.kernelTraffic === 'unavailable' && <p className="notice" role="status">آمار مسیر کرنل فعلاً در دسترس نیست. اعداد ترافیک فقط مسیر Go را نشان می‌دهند.</p>}
-    <section className="stats">{stats.map(stat => <article className="card stat" key={stat.title}><h2>{stat.title}</h2>
-      <div><strong dir="ltr">{stat.value}</strong> <small>{stat.unit}</small></div></article>)}</section>
+    <section className="stats" aria-label="شاخص‌های ترافیک">
+      <article className="card stat stat-traffic">
+        <div className="stat-heading"><h2>ترافیک لحظه‌ای</h2><small dir="ltr">Mbps</small></div>
+        <dl className="stat-rates">
+          <div><dt>دریافت</dt><dd><strong dir="ltr">{status?.online ? mbps(status.rxRate) : '—'}</strong></dd></div>
+          <div><dt>ارسال</dt><dd><strong dir="ltr">{status?.online ? mbps(status.txRate) : '—'}</strong></dd></div>
+        </dl>
+      </article>
+      {stats.map(stat => <article className="card stat" key={stat.title}><h2>{stat.title}</h2>
+        <div><strong dir="ltr">{stat.value}</strong>{stat.unit && <> <small>{stat.unit}</small></>}</div>
+      </article>)}
+    </section>
     <RouteTopology status={status} config={cfg} light={light} openBackend={openBackend} />
     <section className="card chart-card"><div className="section-title"><div><h2>ترافیک تجمیعی</h2>
       <div className="legend"><span className="rx">دریافت</span><span className="tx">ارسال</span><span>مگابیت بر ثانیه</span></div></div>
@@ -125,7 +181,7 @@ function Overview({ status, cfg, light, openBackend }: {
       </select></div>
       {error ? <p role="alert">{error}</p> : <Chart points={points} label="نمودار نرخ دریافت و ارسال" light={light} />}
     </section>
-    {status?.decision && <section className="card decision"><h2>آخرین انتخاب مسیر</h2>
+    {status?.decision && <section className="card decision"><h2>{kernelTraffic ? 'آخرین انتخاب مسیر پشتیبان Go' : 'آخرین انتخاب مسیر'}</h2>
       <p>{backends.find(b => b.id === status.decision?.backend)?.name ?? status.decision.backend} · {strategies[status.decision.strategy]} · امتیاز <bdi dir="ltr">{fmt(status.decision.score)}</bdi>
         {status.decision.retry && ' · انتخاب دوباره پس از خطای اتصال'}</p></section>}
   </>;
@@ -137,7 +193,7 @@ type BackendFocus = { group: string; id: string };
 function Backends({ cfg, status, csrf, save, focus }: {
   cfg: Config; status: Status | null; csrf: string; save: Save; focus: BackendFocus | null;
 }) {
-  const [group, setGroup] = useState(focus?.group ?? cfg.groups[0].id);
+  const [group, setGroup] = useState(focus?.group ?? cfg.groups.find(item => item.backends?.length)?.id ?? cfg.groups[0].id);
   const [edit, setEdit] = useState<{ previous?: string; row: Backend } | null>(() => {
     const row = cfg.groups.find(item => item.id === focus?.group)?.backends?.find(item => item.id === focus?.id);
     return row ? { previous: row.id, row: { ...row } } : null;
@@ -169,7 +225,9 @@ function Backends({ cfg, status, csrf, save, focus }: {
   return <section className="card"><div className="section-title"><div><h2>ورودی‌های خصوصی</h2>
     <p className="muted">اتصال‌های باز هنگام تخلیه در مسیر فعلی ادامه پیدا می‌کنند.</p></div>
     <div className="actions"><select aria-label="گروه ورودی" value={selected.id} onChange={event => { setGroup(event.target.value); setEdit(null); }}>
-      {cfg.groups.map(item => <option key={item.id}>{item.id}</option>)}</select>
+      {cfg.groups.map(item => <option key={item.id} value={item.id}>
+        {[item.id, item.tcp && `TCP ${item.tcp.split(':').at(-1)}`, item.udp && `UDP ${item.udp.split(':').at(-1)}`].filter(Boolean).join(' · ')}
+      </option>)}</select>
       <button className="primary" onClick={() => setEdit({ row: { ...blankBackend } })}>افزودن ورودی</button></div></div>
     {message && <p className="notice" role="status">{message}</p>}
     {edit && <form className="editor" onSubmit={submit}><h3>{edit.previous ? 'ویرایش ورودی' : 'ورودی جدید'}</h3><div className="form-grid">
@@ -185,7 +243,7 @@ function Backends({ cfg, status, csrf, save, focus }: {
       <tbody>{selected.backends.map(row => {
         const b = live.get(row.id);
         return <tr key={row.id}><td><strong>{row.name}</strong><small dir="ltr">{row.tcp || row.udp}</small></td>
-          <td><StatusBadge state={b?.state} /><small>{row.probe ? 'آزمون سرتاسری' : 'آزمون پورت'}</small></td>
+          <td><RouteHealth metrics={b} /></td>
           <td><bdi dir="ltr">{fmt(b?.tcpActive)} / {fmt(b?.udpActive)}</bdi></td><td><bdi dir="ltr">{mbps(b?.rxRate)} / {mbps(b?.txRate)} Mbps</bdi></td>
           <td><bdi dir="ltr">{fmt(b?.rtt || null)} ms</bdi></td>
           <td><div className="actions"><button onClick={() => setEdit({ previous: row.id, row: { ...row } })}>ویرایش</button>
